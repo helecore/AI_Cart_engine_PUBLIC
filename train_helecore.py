@@ -1,8 +1,9 @@
-"""Místní trénink V10 přes více tratí. Do soutěže patří jen agent a jeho NPZ."""
+"""Místní trénink V10 a V12 přes více tratí. Do soutěže patří jen agent a jeho NPZ."""
 from datetime import datetime
 import os
 from pathlib import Path
 import random
+import sys
 
 os.environ["SDL_VIDEODRIVER"] = os.environ["SDL_AUDIODRIVER"] = "dummy"
 os.chdir(Path(__file__).resolve().parent)
@@ -14,10 +15,16 @@ from core.course import lap_route
 from core.TextureAtlas import TextureAtlas
 from core.tracks import load_track, map_path
 from my_sprites.AI_car import AI_car
-from students.agents.HelecoreV10 import HelecoreV10
+if "--v12" in sys.argv:
+    from students.agents.HelecoreV12 import HelecoreV12 as Brain
+    VERSION = 12
+else:
+    from students.agents.HelecoreV10 import HelecoreV10 as Brain
+    VERSION = 10
+PREFIX = f"hc{VERSION}_auto_"
 
 SAVES = Path("students/saves")
-ORIGINAL = SAVES / "helecore_v10.npz"
+ORIGINAL = SAVES / f"helecore_v{VERSION}.npz"
 
 
 TRAINING = ["DefaultRace"] + [f"HCTest{i:02}" for i in range(1, 25)]
@@ -46,7 +53,7 @@ def load_maps():
 
 def race(weights, track):
     blocks, route, walls = track
-    brain = HelecoreV10()
+    brain = Brain()
     brain.set_parameters(weights)
     car = Car_manager._car(brain, jitter=False)
     for step in range(2250):
@@ -72,13 +79,13 @@ def total(weights, tracks):
 
 def read_weights(path):
     with np.load(path, allow_pickle=False) as data:
-        brain = HelecoreV10()
+        brain = Brain()
         brain.set_parameters(data)
         return brain.get_parameters()
 
 
 def main(rounds=5, children=6):
-    print("Trénink V10. Původní soubory zůstanou beze změny.")
+    print(f"Trénink V{VERSION}. Původní soubory zůstanou beze změny.")
     maps = load_maps()
     training = [maps[name] for name in TRAINING]
     checks = [maps[name] for name in CHECKS if name in maps]
@@ -91,7 +98,9 @@ def main(rounds=5, children=6):
     source = ORIGINAL
     best = read_weights(source)
     score, check_score = evaluate(best)
-    for path in sorted(SAVES.glob("hc10_auto_*.npz"), reverse=True):
+    if not np.isfinite(score):
+        raise ValueError("Výchozí model nedokončil všechny tratě.")
+    for path in sorted(SAVES.glob(PREFIX + "*.npz"), reverse=True):
         try:
             candidate = read_weights(path)
         except (ValueError, KeyError, OSError):
@@ -108,7 +117,7 @@ def main(rounds=5, children=6):
         finalists = []
         print(f"Generace {epoch+1}/{rounds}  " + ", ".join(names))
         for _ in range(children):
-            brain = HelecoreV10()
+            brain = Brain()
             brain.set_parameters(best)
             brain.mutate()
             weights = brain.get_parameters()
@@ -119,7 +128,7 @@ def main(rounds=5, children=6):
             value, extra = evaluate(weights)
             if value < score and extra <= check_score:
                 check_score = extra
-                name = "hc10_auto_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".npz"
+                name = PREFIX + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".npz"
                 path = SAVES / name
                 with path.open("xb") as file:
                     np.savez(file, **weights)
@@ -129,7 +138,7 @@ def main(rounds=5, children=6):
     if checks:
         print(f"Součet na dodaných tratích: {check_score/45:.3f} s")
     print("Hotovo. Pro porovnání v Benchmarku použij:")
-    print("HelecoreV10:" + source.name)
+    print(Brain.__name__ + ":" + source.name)
     print("DefaultRace:", round(race(best, maps["DefaultRace"])/45, 3), "s")
 
 
