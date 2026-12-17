@@ -20,6 +20,10 @@ SAVES = Path("students/saves")
 ORIGINAL = SAVES / "helecore_v10.npz"
 
 
+TRAINING = ["DefaultRace"] + [f"HCTest{i:02}" for i in range(1, 25)]
+CHECKS = [f"nahodna_{i}" for i in (3, 5, 12, 21, 40)]
+
+
 def load_maps():
     pygame.init()
     pygame.display.set_mode((1, 1))
@@ -31,7 +35,9 @@ def load_maps():
         atlas.convert_all()
     AI_car.set_atlas(cars)
     maps = {}
-    for name in ["DefaultRace"] + [f"HCTest{i:02}" for i in range(1, 25)]:
+    for name in TRAINING + CHECKS:
+        if name in CHECKS and not map_path(name).is_file():
+            continue
         track = load_track(map_path(name), tiles, TILESIZE)
         route = lap_route(track.tmap.grid, (8, 5))
         maps[name] = track.blocks, route, [wall.rect for wall in track.blocks.sprites]
@@ -72,23 +78,31 @@ def read_weights(path):
 
 
 def main(rounds=5, children=6):
-    print("Trénink V10 na 25 mapách. Původní soubory zůstanou beze změny.")
+    print("Trénink V10. Původní soubory zůstanou beze změny.")
     maps = load_maps()
+    training = [maps[name] for name in TRAINING]
+    checks = [maps[name] for name in CHECKS if name in maps]
+    print(f"Trénink: {len(training)} tratí. Závěrečná kontrola: {len(checks)} dalších tratí.")
+    def evaluate(weights):
+        primary = total(weights, training)
+        extra = total(weights, checks)
+        return primary + extra, extra
+
     source = ORIGINAL
     best = read_weights(source)
-    score = total(best, maps.values())
+    score, check_score = evaluate(best)
     for path in sorted(SAVES.glob("hc10_auto_*.npz"), reverse=True):
         try:
             candidate = read_weights(path)
         except (ValueError, KeyError, OSError):
             continue
-        value = total(candidate, maps.values())
-        if value < score:
-            best, score, source = candidate, value, path
+        value, extra = evaluate(candidate)
+        if value < score and extra <= check_score:
+            best, score, source, check_score = candidate, value, path, extra
         break
     print(f"Start: {source.name}, součet časů {score/45:.3f} s")
     for epoch in range(rounds):
-        names = ["DefaultRace"] + random.sample(list(maps)[1:], 5)
+        names = ["DefaultRace"] + random.sample(TRAINING[1:], 5)
         subset = [maps[name] for name in names]
         cutoff = total(best, subset)
         finalists = []
@@ -102,15 +116,18 @@ def main(rounds=5, children=6):
             if value < cutoff:
                 finalists.append((value, weights))
         for _, weights in sorted(finalists, key=lambda item: item[0])[:2]:
-            value = total(weights, maps.values())
-            if value < score:
+            value, extra = evaluate(weights)
+            if value < score and extra <= check_score:
+                check_score = extra
                 name = "hc10_auto_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".npz"
                 path = SAVES / name
                 with path.open("xb") as file:
                     np.savez(file, **weights)
                 source, best, score = path, weights, value
-                print(f"Zlepšení na 25 mapách: {score/45:.3f} s, uloženo {name}")
+                print(f"Zlepšení na {len(maps)} mapách: {score/45:.3f} s, uloženo {name}")
         print(f"Nejlepší součet: {score/45:.3f} s")
+    if checks:
+        print(f"Součet na dodaných tratích: {check_score/45:.3f} s")
     print("Hotovo. Pro porovnání v Benchmarku použij:")
     print("HelecoreV10:" + source.name)
     print("DefaultRace:", round(race(best, maps["DefaultRace"])/45, 3), "s")
