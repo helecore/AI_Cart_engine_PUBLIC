@@ -1,0 +1,219 @@
+"""Helecore V7 – sledování středu silnice s proměnným předstihem."""
+import math
+import cmath
+import numpy as np
+
+# Souřadnice v pixelech, imaginární osa míří nahoru. Otočení je násobení.
+RAYS = tuple(cmath.rect(1, math.radians(a)) for a in (-90,-45,-20,-5,0,5,20,45,90))
+DEFAULT = np.array([72., 72., 97., 46., 200., 39., 54., 105., 5., 74., 73., 82., 12., .71, 110., 55., 72., .20, 160., 78., 86., 120., 11.7, .60, 140.])
+LOW = np.array([50, 60, 75, 35, 100, 0, 45, 80, 0, 60, 60, 68, 9, .5, 85, 45, 50, .1, 120, 72, 74, 100, 11, .45, 110])
+HIGH = np.array([76, 85, 100, 65, 200, 50, 60, 115, 10, 77, 77, 90, 15, .95, 120, 100, 100, .9, 180, 90, 90, 170, 15, 1, 160])
+
+
+class HelecoreV7:
+    NAME = "HelecoreV7"
+
+    def __init__(self):
+        self.p = DEFAULT.copy()
+        self.score = self.speed = 0.0
+        self.pos = self.cell = None
+        self.incoming = self.previous = self.heading = -1
+        self.roads = {}
+
+    def passcardata(self, x, y, speed):
+        pos = complex(x, -y)
+        if self.pos is not None and abs(pos-self.pos) > 1e-6:
+            self.heading = (pos-self.pos)/abs(pos-self.pos)
+        self.pos, self.speed = pos, speed
+        cell = complex(x//80*80+40, -(y//80*80+40))
+        if self.cell != cell:
+            self.previous = self.incoming
+            if self.cell is not None:
+                self.incoming = (cell-self.cell)/80
+            self.cell = cell
+
+    def scan(self, data):
+        # Když paprsek překročí hranu dlaždice, je zde průjezd.
+        # Rezerva 2 px omezuje vliv zaokrouhlení senzoru u zdi.
+        for ray, distance in zip(RAYS, data):
+            v = ray*self.heading
+            horizontal = 1 if v.real > 0 else -1
+            vertical = 1j if v.imag > 0 else -1j
+            q = self.cell
+            for _ in range(12):
+                offset = q-self.pos
+                tx = (offset.real+40*horizontal)/v.real if abs(v.real)>1e-6 else math.inf
+                ty = (offset.imag+40*vertical.imag)/v.imag if abs(v.imag)>1e-6 else math.inf
+                if min(tx, ty) > 80*distance-2:
+                    break
+                step = horizontal if tx < ty else vertical
+                self.roads.setdefault(q, set()).add(step)
+                q += 80*step
+                self.roads.setdefault(q, set()).add(-step)
+
+    def path(self):
+        q, u = self.cell, self.incoming
+        path = [u]
+        for _ in range(4):
+            exits = self.roads.get(q, set()) - {-u}
+            if len(exits) != 1:
+                break
+            u = next(iter(exits))
+            path.append(u)
+            q += 80*u
+        return path
+
+    def aim(self, path, look):
+        # Pure pursuit: průsečík kružnice kolem auta a osy silnice před ním.
+        q = target = self.cell
+        for direction in path[1:] + [path[-1]]:
+            delta = (q-self.pos)/direction
+            if abs(delta.imag) < look:
+                step = math.sqrt(look**2-delta.imag**2)-delta.real
+                if step >= 0:
+                    target = q+direction*step
+                if step <= 80:
+                    break
+            q += 80*direction
+        return target
+
+
+    def protect(self, path, steer):
+        u=path[0]
+        if len(path)<2:
+            return steer
+        # Přiblížení k rohu dalšího políčka v esíčku.
+        if len(path)>2 and path[1]!=u and path[2]==u:
+            corner=self.cell+40*(u+path[1])
+        elif len(path)>1 and self.previous==path[1] and u!=path[1]:
+            corner=self.cell+40*(path[1]-u)
+        else:
+            return steer
+        d=corner-self.pos
+        if abs(d)>self.speed*.35+18 or (d/self.heading).real<0:
+            return steer
+        best=-1e9
+        # Pro každý směr odhadneme polohu na oblouku při současné rychlosti.
+        # Ponecháme původní povel, jestliže má dostatečnou rezervu.
+        for turn in dict.fromkeys((steer,0,-1,1)):
+            gap=100
+            for ticks in (3,6,9,12,15):
+                yaw=turn*math.radians(100)*ticks/45
+                rel=d-self.heading*(self.speed*ticks/45)*cmath.exp(.5j*yaw)
+                gap=min(gap,max(abs(rel.real),abs(rel.imag)))
+            if gap>=self.p[22]:
+                return turn
+            if gap>best:
+                best,choice=gap,turn
+        return choice
+
+    def decide(self, data):
+        if not any(data):
+            return [1, 0, 0, 0]
+        exit_cos, push, wide, long_look, min_speed = self.p[17:22].tolist()
+        self.scan(data)
+        path = self.path()
+        u = path[0]
+        look, speed, brake, margin, horizon, bonus, tight, fast, exit_bonus, far, zig, zig_speed, pad = self.p[:13].tolist()
+        if self.previous == u and (self.heading/u).real > .91:
+            margin -= bonus
+        straight = len(path)>2 and path[1]==path[2]
+        # Na potvrzené rovince po oblouku můžeme začít zrychlovat dřív.
+        if straight and self.previous != -path[1]:
+            margin -= exit_bonus
+        if straight and path[1]!=u:
+            speed = fast
+        # Dvě navazující zatáčky stejným směrem tvoří vracečku.
+        if len(path)>1 and self.previous == -path[1]:
+            speed, look = 72, tight
+        if len(path)>2 and path[2] == -u:
+            look = tight
+        # Na rovném nájezdu se díváme dál. V esíčku míříme přes obě
+        # zatáčky, pokud zrovna nedokončujeme vracečku.
+        if self.previous == u and (self.heading/u).real > .96:
+            look = far
+        if len(path)>2 and path[2]==u and path[1]!=u and self.previous != -path[1]:
+            look, speed = zig, zig_speed
+        look = min(look, 66) if self.speed < 77 else look
+        if straight and path[1]!=u and self.previous != -path[1]:
+            look = wide
+        # Na rychlé rovince míříme dále za vrchol zatáčky.
+        if self.previous == u and (self.heading/u).real>.88 and self.speed > min_speed and len(path)>1:
+            look = long_look
+        target = self.aim(path, look)
+        # Omezíme směr k cíli tak, aby mířil za vnitřní hranu zatáčky.
+        if len(path)>2 and path[1]==u and path[2]!=u:
+            corner = self.cell + (u+path[2])*40
+            safe = corner + (u-path[2])*pad
+            if abs(safe-self.pos)>1e-8 and cmath.phase((target-self.pos)/(safe-self.pos))*(path[2]/u).imag > 0:
+                target = safe
+        if len(path)>1 and u != path[1]:
+            corner = self.cell + (path[1]-u)*40
+            rel = (corner-self.pos)/u
+            sign = (path[1]/u).imag
+            if rel.real > -4 and rel.imag*sign > 0:
+                safe = corner + (u-path[1])*pad
+                if abs(safe-self.pos)>1e-8 and cmath.phase((target-self.pos)/(safe-self.pos))*sign > 0:
+                    target = safe
+        angle = cmath.phase((target-self.pos)/self.heading)
+        clear = min(data[4], data[3]+.35, data[5]+.35)*80
+        if straight and self.previous != -path[1]:
+            length = 200 if len(path)>3 and path[3]==path[2] else 120
+            clear = max(clear, min(horizon, length)-((self.pos-self.cell)/path[1]).real)
+        # Dvě těsné zatáčky po sobě omezují prostor pro korekci stopy.
+        if self.previous != u and not straight and (len(path)<2 or path[1]!=u):
+            clear = min(clear, 120)
+            speed = min(speed,72)
+        # Z rovnice pro brzdnou dráhu odvodíme rychlost před zatáčkou.
+        limit = min(260, math.sqrt(speed**2+2*brake*max(0, clear-40-margin)))
+
+        # Na potvrzené rovince předpovíme rychlost a dojezd po jednom
+        # kroku s plynem. Pokud by nezbylo místo, platí původní limit.
+        align, corner_speed, reserve, turn_space = self.p[13:17]
+        if straight and (self.heading/path[1]).real > align and self.speed >= limit:
+            forward = path[1]
+            length = 200 if len(path)>3 and path[3]==forward else 120
+            room = length - ((self.pos-self.cell)/forward).real
+            turn_time = abs(cmath.phase(self.heading/forward)) / math.radians(100)
+            future = self.speed + 100/45
+            braking = max(0, (future**2-corner_speed**2)/200)
+            if future/45 + braking + reserve <= room and future*turn_time < turn_space:
+                limit = future
+
+        # Výjezd po oblouku do volného prostoru.
+        if straight and self.previous != -path[1]:
+            yaw = (self.heading/path[1]).real
+            if path[1]!=u and yaw>exit_cos:
+                limit = max(limit, push)
+            if path[1]==u and self.previous!=u and yaw>.8:
+                limit = max(limit, push)
+        if straight and self.previous == -path[1] and (self.heading/path[1]).real > self.p[23]:
+            limit = max(limit, self.p[24])
+        steer = self.protect(path,int(angle>.025)-int(angle<-.025))
+        return [int(self.speed<limit), int(self.speed>=limit),
+                int(steer>0), int(steer<0)]
+
+    def calculate_score(self, distance, time, no):
+        self.score = distance + .05*time
+
+    def getscore(self):
+        return self.score
+
+    def mutate(self):
+        noise = np.random.normal(size=25)*[1.2, 1, 1, 1.5, 6, 2, 1, 2, 1, 1, 1, 2, .5, .02, 2, 2, 2, .02, 2, 1, 1, 2, .15, .02, 2]
+        self.p = np.clip(self.p+noise, LOW, HIGH)
+
+    def store(self):
+        self.parameters = self.get_parameters()
+
+    def get_parameters(self):
+        return {"hc7": self.p.copy()}
+
+    def set_parameters(self, parameters):
+        p = np.array(parameters["hc7"], dtype=float, copy=True)
+        if p.shape != DEFAULT.shape or not np.isfinite(p).all() or (p<LOW).any() or (p>HIGH).any():
+            raise ValueError("Neplatné parametry HelecoreV7")
+        self.p = p
+
+
+
